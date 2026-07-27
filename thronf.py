@@ -241,7 +241,10 @@ class _ArgTypeReader:
                 ) from e
             return s
         except BaseException as e:
-            print(f"wtf {s}, {e}, {self.fieldtype}")
+            print(
+                f"uncaught argument parsing error on string {repr(s)}: {e}, (intended type {self.fieldtype})",
+                file=sys.stderr,
+            )
             raise e
 
 
