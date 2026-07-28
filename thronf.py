@@ -1,5 +1,5 @@
 from typing import TypeVar, Type, Callable, Any, Union, Sequence, Tuple, Mapping
-from typing import Optional, get_args, get_origin, cast, get_type_hints, final
+from typing import Optional, get_args, get_origin, cast, get_type_hints
 from typing import Dict, TextIO, Literal, List, ForwardRef
 from types import MemberDescriptorType
 import collections.abc as abc
@@ -21,6 +21,15 @@ except ImportError:
 _T = TypeVar("_T")
 ThronfigSubclassT = TypeVar("ThronfigSubclassT", bound="Thronfig")
 ATOMIC_TYPES = (str, bool, int, float, type(None))
+
+
+class _MISSING_pretty_type:
+    def __repr__(self):
+        return "<MISSING>"
+
+
+_MISSING_pretty = _MISSING_pretty_type()
+
 ThronfigValueT = Union[
     str,
     bool,
@@ -37,8 +46,10 @@ PreInitValueT = Union[
     int,
     float,
     type(None),
+    _MISSING_pretty_type,
     Sequence["PreInitValueT"],
     Mapping[str, "PreInitValueT"],
+    "Thronfig",
     "_PreInitT",
 ]
 _PreInitT = Mapping[str, PreInitValueT]
@@ -50,14 +61,7 @@ class ThronfigDefaultBehavior:
 
     ignore_unknown_fields: bool = True
     catch_missing_arguments_during_typecheck_not_argparse: bool = True
-
-
-class MISSING_pretty_type:
-    def __repr__(self):
-        return "<MISSING>"
-
-
-MISSING_pretty = MISSING_pretty_type()
+    allow_parsing_None_as_JSON_null: bool = True
 
 
 class InvalidConfigError(TypeError):
@@ -192,40 +196,19 @@ class _ThronfigArgparseAction(argparse.Action):
 
 
 class _ArgTypeReader:
-    """for use as the type reader function in ArgumentParser.add_argument.
-    All this could have just been a curried function (where fieldtype and the flag are
-    partially applied), but somehow py 3.12 broke all of that and assigned wrong type reader
-    functions to the arguments so I have to use an object now"""
-
-    def __init__(self, fieldtype: Type, allow_parsing_none_and_null: bool):
+    def __init__(self, fieldtype: Type):
         if fieldtype is str:
             self.reader = str
         else:
             self.reader = json.loads
-
-        self.allow_parsing_none_and_null = allow_parsing_none_and_null
         self.fieldtype = fieldtype
-        try:
-            self.is_thronfig_subclass = issubclass(self.fieldtype, Thronfig)
-        except TypeError:
-            self.is_thronfig_subclass = False
 
     def __call__(self, s: str):
-        if self.allow_parsing_none_and_null:
-            if s == "None" or s == "null":
-                return None
+        if ThronfigDefaultBehavior.allow_parsing_None_as_JSON_null:
+            if self.fieldtype is not str and s == "None":
+                s = "null"
         try:
-            ret = self.reader(s)
-            if self.is_thronfig_subclass and (
-                not isinstance(ret, dict)
-                or not _only_expected_kwargs(self.fieldtype.__init__, ret)
-            ):
-                raise argparse.ArgumentTypeError(
-                    f"expected a JSON string for an object of type {self.fieldtype.__qualname__}"
-                    + (", or None/null" if self.allow_parsing_none_and_null else "")
-                    + f", but {repr(s)} does not satisfy"
-                )
-            return ret
+            return self.reader(s)
         except json.JSONDecodeError as e:
             if not s:
                 # empty string fails the decoder, but for us returning None is fine
@@ -249,12 +232,10 @@ class _ArgTypeReader:
 
 
 class _ArgTupleTypesReader:
-    def __init__(self, tuple_types: Sequence[Type], allow_parsing_none_and_null: bool):
+    def __init__(self, tuple_types: Sequence[Type]):
         assert Ellipsis not in tuple_types, "Tuple[T,...] should be treated as Sequence!!"
         self.n_items_read = 0
-        self.readers = tuple(
-            _ArgTypeReader(ty, allow_parsing_none_and_null) for ty in tuple_types
-        )
+        self.readers = tuple(_ArgTypeReader(ty) for ty in tuple_types)
 
     def __call__(self, s: str):
         ret = self.readers[self.n_items_read](s)
@@ -308,18 +289,6 @@ class Thronfig:
         # to be overridden by superclasses, and to be run recursively (from bottom up)
         pass
 
-    @final
-    def __post_init__(self):
-        """
-        WARNING: Thronfig uses `__post_init__` internally to trigger a typecheck
-        upon direct object construction from user code. As such, do NOT override
-        `__post_init__` in Thronfig subclasses. To add your own post-init logic,
-        use `__post_typecheck__` instead.
-        """
-        if hasattr(self.__class__, "_THRONFIG_IS_TYPECHECKING"):
-            return
-        self.typecheck_and_convert()
-
     @classmethod
     def __get_default_field_value(
         cls, fieldspec: Field, value_for_nodefaults: Any = MISSING
@@ -337,19 +306,28 @@ class Thronfig:
 
     @classmethod
     def make_default_dict(
-        cls: Type[ThronfigSubclassT], value_for_nodefaults: Any = MISSING
+        cls: Type[ThronfigSubclassT],
+        value_for_nodefaults: Any = MISSING,
     ) -> Dict[str, Any]:
-        return {
-            fieldspec.name: (
-                classval := cls.__get_default_field_value(fieldspec, value_for_nodefaults),
-                (
-                    classval.__class__.make_default_dict(value_for_nodefaults)
-                    if isinstance(classval, Thronfig)
-                    else classval
-                ),
-            )[-1]
-            for fieldspec in fields(cls)
-        }
+        def go(_cl: Type[Thronfig], override_dict: Union[Dict[str, Any], Any] = None):
+            ret = {}
+            for fieldspec in fields(_cl):
+                fieldname = fieldspec.name
+                override = (
+                    override_dict.get(fieldname, value_for_nodefaults)
+                    if isinstance(override_dict, dict)
+                    else value_for_nodefaults
+                )
+                classval = _cl.__get_default_field_value(fieldspec, override)
+                if isinstance(classval, Thronfig):
+                    # because classval's default_factory may already populate some deeper
+                    # Thronfig-typed fields with a default, we will use classval itself as an
+                    # override onto classval.__class__'s default dict
+                    classval = go(classval.__class__, classval.to_dict())
+                ret[fieldname] = classval
+            return ret
+
+        return go(cls)
 
     @classmethod
     def make_default(
@@ -389,16 +367,10 @@ class Thronfig:
         # this and typecheck_and_convert are the only places in this module
         # where we init cls using its constructor (everything else will call
         # this from_dict classmethod here)
-        cls._THRONFIG_IS_TYPECHECKING = True
         thronfig = cls(**_all_expected_kwargs(cls.__init__, dict_to_convert))
 
         # then we can typecheck
         thronfig.typecheck_and_convert(ignore_unknown_fields=ignore_unknown_fields)
-        try:
-            del cls._THRONFIG_IS_TYPECHECKING
-        except AttributeError:
-            pass
-
         return thronfig
 
     @classmethod
@@ -456,7 +428,7 @@ class Thronfig:
             name: str,
             seq_indices: Tuple[int, ...],
             expected_type: Union[Type, ForwardRef],
-            value: Union[PreInitValueT, ThronfigValueT],
+            value: PreInitValueT,
             union_nest_level: int,
             is_directly_union_branch: bool,
         ) -> ThronfigValueT:
@@ -467,7 +439,11 @@ class Thronfig:
                     if isinstance(value, Thronfig):
                         for fieldspec in fields(value):
                             if isinstance(getattr(value, fieldspec.name), _MISSING_TYPE):
-                                setattr(value, fieldspec.name, MISSING_pretty)
+                                setattr(value, fieldspec.name, _MISSING_pretty)
+                    elif isinstance(value, dict):
+                        for k, v in value.items():
+                            if isinstance(v, _MISSING_TYPE):
+                                value[k] = _MISSING_pretty
                     error_type = BadTypeAnnotation if badtype else ConfigDoesNotTypecheck
                     raise error_type(
                         f"""
@@ -601,7 +577,7 @@ class Thronfig:
                         "is not a dict-like mapping or Thronfig dataclass",
                     )
                     value = cast(Union[Mapping, Thronfig], value)
-                    dict_: Mapping[str, Union[PreInitValueT, ThronfigValueT]] = (
+                    dict_: Mapping[str, PreInitValueT] = (
                         dict(value) if isinstance(value, Mapping) else value.to_dict()
                     )
                     dict_ = _patch_dict_inplace(expected_type.make_default_dict(), dict_)
@@ -610,7 +586,9 @@ class Thronfig:
                         fieldtype = cast(Type, fieldspec.type)
                         if fieldname in dict_:
                             assert_(
-                                not isinstance(dict_[fieldname], _MISSING_TYPE),
+                                not isinstance(
+                                    dict_[fieldname], (_MISSING_TYPE, _MISSING_pretty_type)
+                                ),
                                 f"has no specified value for field '{fieldname}' but the {_format_typename(expected_type)} field '{fieldname}' had no default declared either",
                             )
                             dict_[fieldname] = go(
@@ -622,7 +600,6 @@ class Thronfig:
                                 False,
                             )
 
-                    expected_type._THRONFIG_IS_TYPECHECKING = True
                     expected_thronfig = expected_type(
                         **(
                             _only_expected_kwargs(expected_type.__init__, dict_)
@@ -632,10 +609,6 @@ class Thronfig:
                     )
                     # this is a typechecked and converted thronfig, run __post_typecheck__
                     expected_thronfig.__post_typecheck__()
-                    try:
-                        del expected_type._THRONFIG_IS_TYPECHECKING
-                    except AttributeError:
-                        pass
                     return expected_thronfig
                 else:
                     # allow one type of value cast: if the expected type is float and the
@@ -664,7 +637,6 @@ class Thronfig:
         parent_argparser_or_group: Union[argparse.ArgumentParser, argparse._ArgumentGroup],
         argparse_prefix: str,
         config_fields_mapped_from_namespace_fields: Optional[Sequence[str]],
-        allow_parsing_none_and_null: bool = True,
         args_required_if_no_default: bool = False,
     ):
         for fieldspec in fields(cls):
@@ -695,9 +667,7 @@ class Thronfig:
                 child_argparser_prefix = argparse_prefix + (
                     fieldname if argparse_prefix == "" else "." + fieldname
                 )
-                child_argparser_group = parent_argparser_or_group.add_argument_group(
-                    child_argparser_prefix
-                )
+                parent_argparser_or_group.add_argument_group(child_argparser_prefix)
 
                 # always offer the ability to specify the whole complex field as JSON string
                 # but this is never a required argument
@@ -711,14 +681,14 @@ class Thronfig:
                 parent_argparser_or_group.add_argument(
                     "--" + accessor_string,
                     action=_ThronfigArgparseAction,
-                    type=_ArgTypeReader(fieldtype, allow_parsing_none_and_null),
+                    type=_ArgTypeReader(fieldtype),
                     dest=None,
                     nargs=None,
                     required=False,  # subfields will be registered, so this is always optional
                 )
 
                 fieldtype.__register_argparsers_recursively(
-                    child_argparser_group,
+                    parent_argparser_or_group,
                     child_argparser_prefix,
                     config_fields_mapped_from_namespace_fields,
                     args_required_if_no_default=False,
@@ -744,13 +714,13 @@ class Thronfig:
                 if origin is abc.Sequence or (
                     origin is tuple and len(_args) == 2 and _args[1] is Ellipsis
                 ):
-                    typereader = _ArgTypeReader(_args[0], allow_parsing_none_and_null)
+                    typereader = _ArgTypeReader(_args[0])
                     nargs = "*"
                 elif origin is tuple:
-                    typereader = _ArgTupleTypesReader(_args, allow_parsing_none_and_null)
+                    typereader = _ArgTupleTypesReader(_args)
                     nargs = len(_args)
                 else:
-                    typereader = _ArgTypeReader(fieldtype, allow_parsing_none_and_null)
+                    typereader = _ArgTypeReader(fieldtype)
                     nargs = None
 
                 parent_argparser_or_group.add_argument(
@@ -769,7 +739,6 @@ class Thronfig:
         args: Optional[Sequence[str]] = None,
         extend_existing_parser: Optional[argparse.ArgumentParser] = None,
         map_namespace_fields_to_config_fields: Optional[Mapping[str, str]] = None,
-        allow_parsing_none_and_null=True,
         ignore_unknown_fields=True,
         expect_all_args_to_be_known=True,
         top_level_argparse_prefix: str = "",
@@ -810,7 +779,6 @@ class Thronfig:
             tuple(map_namespace_fields_to_config_fields.values())
             if map_namespace_fields_to_config_fields
             else None,
-            allow_parsing_none_and_null=allow_parsing_none_and_null,
         )
 
         namespace, remains = _parse_args_mine(parser, args, expect_all_args_to_be_known)
@@ -847,7 +815,6 @@ class Thronfig:
         args: Optional[Sequence[str]] = None,
         extend_existing_parser: Optional[argparse.ArgumentParser] = None,
         map_namespace_fields_to_config_fields: Optional[Mapping[str, str]] = None,
-        allow_parsing_none_and_null=True,
         ignore_unknown_fields=True,
         expect_all_args_to_be_known=True,
         top_level_argparse_prefix: str = "",
@@ -914,7 +881,6 @@ class Thronfig:
         cls.__register_argparsers_recursively(
             parser,
             top_level_argparse_prefix,
-            allow_parsing_none_and_null=allow_parsing_none_and_null,
             config_fields_mapped_from_namespace_fields=tuple(
                 map_namespace_fields_to_config_fields.values()
             )
@@ -985,7 +951,6 @@ class Thronfig:
                 tuple(map_namespace_fields_to_config_fields.values())
                 if map_namespace_fields_to_config_fields
                 else None,
-                allow_parsing_none_and_null=allow_parsing_none_and_null,
                 args_required_if_no_default=True,
             )
 
