@@ -18,3 +18,9 @@ homepage = "https://github.com/namanhd/thronf"
 
 [tool.flit.module]
 name = "thronf"
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 92
