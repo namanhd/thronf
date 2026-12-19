@@ -33,9 +33,11 @@ class Testfig(Thronfig):
     arr2d: Sequence[Sequence[int]]
     arr2dsub: Sequence[Sequence[Subfig]]
 
+
 @thronfigure
 def main(config: Testfig):
     print(config)
+
 
 if __name__ == "__main__":
     main()
@@ -97,59 +99,60 @@ Other ways to load a config and patch values onto a config:
 - `<your Thronfig subclass instance>.patch_from_command_line_args(...)`
 will read command line args to override values on an existing config instance
 
-## Plain dataclasses
-
+### Plain dataclass API
 Any dataclass, even without subclassing `Thronfig`, can be loaded from and
-dumped to JSON-able dicts in place:
+dumped to JSON-able dicts:
 
 ```python
 from __future__ import annotations
 from dataclasses import dataclass, field
 import thronf
 
+
 @dataclass(frozen=True)
 class Leaf:
     name: str
-    weight: float | None = None   # `X | Y` in string annotations needs python >= 3.10
+    weight: float | None = None  # `X | Y` in string annotations needs python >= 3.10
+
 
 @dataclass
 class Tree:
     leaves: list[Leaf] = field(default_factory=list)
     counts: dict[int, int] = field(default_factory=dict)
 
+
 tree = thronf.load(Tree, {"leaves": [{"name": "a"}], "counts": {"1": 2}})
-d = thronf.dump(tree)            # {"leaves": [{"name": "a", "weight": None}], "counts": {"1": 2}}
+d = thronf.dump(tree)  # {"leaves": [{"name": "a", "weight": None}], "counts": {"1": 2}}
 s = thronf.dumps(tree, indent=2)
 assert thronf.loads(Tree, s) == tree
 ```
 
-- Field annotations are resolved in the dataclass's own module (`typing.get_type_hints`),
-  so `from __future__ import annotations`, nested dataclasses and module-level type aliases
-  work. Missing fields get the dataclass's declared defaults. Frozen dataclasses are fine.
-- `ignore_unknown_fields=False` raises `ConfigDoesNotTypecheck` on undeclared keys
-  (`"default"` uses `ThronfigDefaultBehavior.ignore_unknown_fields`).
-- Containers: `list[T]` loads as a list; `tuple[...]` and `Sequence[T]` load as tuples;
-  `set[T]` / `frozenset[T]` load from lists and dump as sorted lists; `dict[K, V]` with
-  `K` = `int`, `float` or `bool` stores keys as strings in JSON and parses them back.
-  Enums dump as their values.
-- Custom types: register hooks used on both load and dump, matched by
-  `typing.get_origin(t) or t` (and subclasses):
+### Other usage notes
+- Field annotations are resolved in the module in which the dataclass is defined
+  (via `typing.get_type_hints`), so `from __future__ import annotations`, nested
+  dataclasses, and module-level type aliases work.
+- Missing fields get the dataclass's declared defaults.
+- On load from a dictionary or JSON object, if `ignore_unknown_fields=False`, undeclared
+  keys will raise `ConfigDoesNotTypecheck`.
+- Containers: values of declared type `list[T]` are loaded as a list;
+  `tuple[...]` and `Sequence[T]` load as tuples. Values of declared type `set[T]` and
+  `frozenset[T]` load from lists and dump as sorted lists; `dict[K, V]` with `K`
+  = `int`, `float` or `bool` are supported, dumped as string keys in JSON and parsed into
+  their types on load. Enums dump as their values.
+- Custom types can be registered, matched by `typing.get_origin(t) or t` (and subclasses).
+  Provide a dump and a load function:
   ```python
   thronf.register_type(MyVec, dump=lambda v: v.xs, load=lambda d: MyVec(*d))
   thronf.register_numpy()  # ndarray <-> nested lists (dtype from NDArray[np.float64]), numpy scalars
   ```
-  If the load hook throws, the value is rejected. If this happens while expecting a registered type inside a `Union`, the next union branch is tried.
+  If the load function throws, the value is rejected. If this happens while
+  expecting a registered type inside a `Union`, the next union branch is tried.
 - Unions of dataclasses: by default the first branch that typechecks wins. To make them
   unambiguous, either give each member a `Literal`-typed tag field (e.g.
   `kind: Literal["circle"] = "circle"`), or dump with `tag_unions=True`, which writes a
-  `"__type__": "ClassName"` entry for values in unions of several dataclasses. The tag key
-  is always honored on load; it is configurable via `ThronfigDefaultBehavior.union_tag_key`
-  (and `ThronfigDefaultBehavior.tag_unions_on_dump` sets the dump default).
-- Floats round-trip exactly through `dump` -> `json` -> `load`; `inf`/`nan` use Python's
+  `"__type__": "ClassName"` entry for values in unions of several dataclasses. Set `ThronfigDefaultBehavior.tag_unions_on_dump` to change the dump default. The tag key
+  is always honored on load; what the key is can be configured with `ThronfigDefaultBehavior.union_tag_key`
+- Floats survive a `dump` -> `json` -> `load` round trip; `inf`/`nan` use Python's
   JSON `Infinity`/`NaN`.
-
-`Thronfig.to_dict` / `to_json_string` / `save_to_json_file` now go through `thronf.dump`,
-so configs containing sets, non-str dict keys or registered custom types serialize to JSON.
-
-Python 3.9 is supported, but there `X | Y` unions written in string annotations cannot be
-evaluated; use `Optional[...]` / `Union[...]` in Python 3.9.
+- `X | Y` for writing unions is allowed, but this is a Python >= 3.10 feature.
+  Use `Optional[...]` / `Union[...]` in Python 3.9.
